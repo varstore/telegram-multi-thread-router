@@ -65,6 +65,8 @@ class _QueueItem:
     text: str | None
     input_items: list[dict[str, Any]] | None = None
     reply_to_message_id: int | None = None
+    origin_thread_id: int | None = None
+    """See SessionRunner._QueueItem.origin_thread_id — same wake-up semantics."""
 
 
 class CodexRunner:
@@ -993,10 +995,27 @@ class CodexRunner:
                     logger.warning("Failed to send codex text to thread %d (even plain)", self.thread_id)
             self._turn_first_text_sent = True
 
-    async def enqueue(self, text: str, reply_to_message_id: int | None = None) -> None:
-        """Queue a prompt for the next or active Codex turn."""
+    async def enqueue(
+        self,
+        text: str,
+        reply_to_message_id: int | None = None,
+        *,
+        origin_thread_id: int | None = None,
+    ) -> None:
+        """Queue a prompt for the next or active Codex turn.
+
+        ``origin_thread_id`` propagates wake-up routing for sub-agent → orchestrator
+        notifications, mirroring SessionRunner. Currently the Codex runner does
+        not yet emit wake-ups on turn complete (no callback hook); this parameter
+        exists so the SessionBackend protocol stays uniform across providers.
+        """
         await self._message_queue.put(
-            _QueueItem(text=text, input_items=None, reply_to_message_id=reply_to_message_id)
+            _QueueItem(
+                text=text,
+                input_items=None,
+                reply_to_message_id=reply_to_message_id,
+                origin_thread_id=origin_thread_id,
+            )
         )
 
     async def enqueue_image(

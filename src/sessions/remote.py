@@ -77,11 +77,22 @@ class RemoteSession:
                 f"Worker '{self.worker_id}' is not connected. Cannot start session."
             )
 
-    async def enqueue(self, text: str, reply_to_message_id: int | None = None) -> None:
+    async def enqueue(
+        self,
+        text: str,
+        reply_to_message_id: int | None = None,
+        *,
+        origin_thread_id: int | None = None,
+    ) -> None:
         """Forward a user message to the worker.
 
         Raises ConnectionError if the worker is not connected, so the caller
         can notify the user instead of silently dropping the message.
+
+        ``origin_thread_id`` is intentionally NOT forwarded over the wire yet:
+        wake-up routing is local-only in the current iteration. A remote
+        sub-agent that finishes a delegated turn will not emit a wake-up to its
+        local orchestrator; tracked as a follow-up in the wake-up PR.
         """
         sent = await self._registry.send_to(
             self.worker_id,

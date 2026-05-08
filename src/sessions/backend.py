@@ -238,7 +238,13 @@ class SessionBackend(Protocol):
 
     async def start(self) -> None: ...
 
-    async def enqueue(self, text: str, reply_to_message_id: int | None = None) -> None: ...
+    async def enqueue(
+        self,
+        text: str,
+        reply_to_message_id: int | None = None,
+        *,
+        origin_thread_id: int | None = None,
+    ) -> None: ...
 
     async def interrupt(self) -> bool: ...
 

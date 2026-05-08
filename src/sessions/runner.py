@@ -52,6 +52,13 @@ class _QueueItem:
     text: str | None  # None = stop sentinel
     reply_to_message_id: int | None = None
     content_blocks: list | None = None  # For image messages: list of Anthropic content blocks
+    origin_thread_id: int | None = None
+    """Thread that originated this message via mcp__orchestrator__send_to_session.
+
+    When set, the receiving runner will, upon turn completion, emit a wake-up
+    notification back into the originating session's queue. Lets an orchestrator
+    delegate work to a sub-agent without having to poll for completion.
+    """
 
 
 async def _dummy_pretool_hook(input_data, tool_use_id, context):
@@ -168,12 +175,18 @@ class SessionRunner:
         self._system_prompt_override: str | None = None  # Override default system prompt
         self._last_seen_model: str | None = None  # Track model changes across turns
         self._current_reply_to: int | None = None  # message_id to reply to for current turn
+        self._current_origin: int | None = None  # thread_id of orchestrator that delegated current turn
         self._effort: str | None = None  # Track effort level (updated from SDK system messages)
         self.auto_mode: bool = False  # Auto-approve all permissions (no prompts)
         self.goal_text: str | None = None  # Goal mode target (None = disabled)
         self._on_turn_complete: Callable[[], Awaitable[None]] | None = None
         self._provider_exhausted_callback: Callable[[str], Awaitable[None]] | None = None
         self._provider_exhausted_notified = False
+        # Wake-up callback: called when a turn that originated from another thread
+        # completes. Set by SessionManager after construction. Signature:
+        #     (origin_thread_id: int, sender_thread_id: int, sender_name: str | None) -> Awaitable[None]
+        # Implementation deduplicates with batching window to avoid wake-up storms.
+        self._on_subagent_done_callback: Callable[[int, int, str | None], Awaitable[None]] | None = None
         # (removed _consecutive_perm_timeouts — abort on first timeout now)
 
         # Initialize allowed tools from global permissions
@@ -231,6 +244,7 @@ class SessionRunner:
                         break
                     self.state = SessionState.RUNNING
                     self._current_reply_to = item.reply_to_message_id
+                    self._current_origin = item.origin_thread_id
                     # Create per-turn UX helpers with session metadata
                     self._status = StatusUpdater(
                         self._bot, self._chat_id, self.thread_id,
@@ -254,6 +268,22 @@ class SessionRunner:
                         await self._typing.stop()
                         self._typing = None
                     self._current_reply_to = None
+                    # Wake-up: notify the orchestrator that delegated this turn (if any).
+                    # Captures origin BEFORE clearing state so subsequent turns aren't tagged.
+                    origin_to_notify = self._current_origin
+                    self._current_origin = None
+                    if origin_to_notify is not None and self._on_subagent_done_callback is not None:
+                        try:
+                            await self._on_subagent_done_callback(
+                                origin_to_notify,
+                                self.thread_id,
+                                None,  # sender_name resolved by SessionManager from DB
+                            )
+                        except Exception as e:
+                            logger.warning(
+                                "Wake-up callback failed for origin %d (sender %d): %s",
+                                origin_to_notify, self.thread_id, e,
+                            )
                     if self.state == SessionState.STOPPED:
                         break
                     await update_session_state(self.thread_id, "idle")
@@ -323,6 +353,10 @@ class SessionRunner:
                 # Inject mid-turn
                 logger.info("Injecting mid-turn message in thread %d", self.thread_id)
                 self._current_reply_to = item.reply_to_message_id
+                # Update origin so the wake-up at turn-complete reflects the
+                # most recent delegating thread, not a stale earlier value.
+                if item.origin_thread_id is not None:
+                    self._current_origin = item.origin_thread_id
                 await self._send_query(client, item)
         except asyncio.CancelledError:
             pass
@@ -829,9 +863,24 @@ class SessionRunner:
         else:
             await client.query(item.text)
 
-    async def enqueue(self, text: str, reply_to_message_id: int | None = None) -> None:
-        """Queue a user message with optional reply tracking."""
-        await self._message_queue.put(_QueueItem(text=text, reply_to_message_id=reply_to_message_id))
+    async def enqueue(
+        self,
+        text: str,
+        reply_to_message_id: int | None = None,
+        *,
+        origin_thread_id: int | None = None,
+    ) -> None:
+        """Queue a user message with optional reply tracking.
+
+        When ``origin_thread_id`` is set, the runner emits a wake-up notification
+        back to that thread's session upon turn completion. Used by sub-agents
+        to ping their orchestrator when delegated work is done.
+        """
+        await self._message_queue.put(_QueueItem(
+            text=text,
+            reply_to_message_id=reply_to_message_id,
+            origin_thread_id=origin_thread_id,
+        ))
 
     async def enqueue_image(
         self,
