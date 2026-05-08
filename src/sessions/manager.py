@@ -38,6 +38,13 @@ class SessionManager:
         self._sessions: dict[int, SessionBackend] = {}
         self._lock = asyncio.Lock()
         self._question_manager = question_manager
+        # Wake-up batching: maps origin_thread_id → list of (sender_thread_id, sender_name).
+        # Each entry has a 5s flush timer; new wake-ups within the window accumulate.
+        # On flush, one consolidated notification is enqueued into the origin's session.
+        self._pending_wakeups: dict[int, list[tuple[int, str | None]]] = {}
+        self._wakeup_timers: dict[int, asyncio.Task] = {}
+        self._wakeup_lock = asyncio.Lock()
+        self._wakeup_window_s: float = 5.0
 
     async def create(
         self,
@@ -98,6 +105,9 @@ class SessionManager:
                     session_id=session_id or backend_session_id,
                     model=model,
                 )
+                # Wire up sub-agent wake-up: when a delegated turn completes here,
+                # the runner calls back into the manager to notify the originator.
+                runner._on_subagent_done_callback = self.handle_subagent_done
             self._sessions[thread_id] = runner
             await runner.start()
             return runner
@@ -247,6 +257,98 @@ class SessionManager:
     def get(self, thread_id: int) -> Optional[SessionBackend]:
         """Return the runner/session for thread_id, or None if not found."""
         return self._sessions.get(thread_id)
+
+    async def handle_subagent_done(
+        self,
+        origin_thread_id: int,
+        sender_thread_id: int,
+        sender_name: str | None = None,
+    ) -> None:
+        """Sub-agent finished a delegated turn → ping the originator.
+
+        Implements a 5-second batching window per origin: if multiple sub-agents
+        finish in quick succession, their wake-ups are coalesced into a single
+        notification message. This prevents an orchestrator that delegated to
+        N specialists in parallel from being flooded with N separate pings.
+
+        The notification text is enqueued into the origin's session as a regular
+        user message; the originating runner picks it up via its mid-turn
+        injector or on its next idle tick, identical to a Telegram user message.
+        """
+        # Resolve sender name from DB if not provided (best-effort; safe to skip).
+        if sender_name is None:
+            try:
+                row = await get_session_by_thread(sender_thread_id)
+                # Topics table holds the human-readable name; fall back to thread id.
+                from src.db.queries import get_topic_by_thread
+                topic = await get_topic_by_thread(sender_thread_id)
+                if topic:
+                    sender_name = topic.get("name")
+            except Exception:
+                pass
+
+        async with self._wakeup_lock:
+            self._pending_wakeups.setdefault(origin_thread_id, []).append(
+                (sender_thread_id, sender_name)
+            )
+            # If a flush timer is already running for this origin, the new entry
+            # rides along — no new timer needed.
+            if origin_thread_id in self._wakeup_timers:
+                return
+            self._wakeup_timers[origin_thread_id] = asyncio.create_task(
+                self._flush_wakeups_after_delay(origin_thread_id)
+            )
+
+    async def _flush_wakeups_after_delay(self, origin_thread_id: int) -> None:
+        """Sleep ``_wakeup_window_s`` then enqueue consolidated wake-up message."""
+        try:
+            await asyncio.sleep(self._wakeup_window_s)
+            async with self._wakeup_lock:
+                batch = self._pending_wakeups.pop(origin_thread_id, [])
+                self._wakeup_timers.pop(origin_thread_id, None)
+
+            if not batch:
+                return
+
+            origin_runner = self._sessions.get(origin_thread_id)
+            if origin_runner is None:
+                logger.info(
+                    "Wake-up dropped: origin thread %d has no active session "
+                    "(batch size %d)",
+                    origin_thread_id, len(batch),
+                )
+                return
+
+            # Build human-readable notification.
+            if len(batch) == 1:
+                tid, name = batch[0]
+                label = f"{name} (#{tid})" if name else f"#{tid}"
+                text = f"[wake-up] Sub-agent {label} finished. Read its reply and decide next step."
+            else:
+                lines = [f"[wake-up] {len(batch)} sub-agents finished:"]
+                for tid, name in batch:
+                    label = f"{name} (#{tid})" if name else f"#{tid}"
+                    lines.append(f"  • {label}")
+                lines.append("Read their replies and decide next step.")
+                text = "\n".join(lines)
+
+            try:
+                await origin_runner.enqueue(text)
+                logger.info(
+                    "Wake-up delivered to thread %d: %d sub-agent(s)",
+                    origin_thread_id, len(batch),
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to enqueue wake-up to thread %d: %s",
+                    origin_thread_id, e,
+                )
+        except asyncio.CancelledError:
+            # Timer cancelled (e.g. session manager shutdown) — discard pending batch.
+            async with self._wakeup_lock:
+                self._pending_wakeups.pop(origin_thread_id, None)
+                self._wakeup_timers.pop(origin_thread_id, None)
+            raise
 
     async def stop(self, thread_id: int) -> None:
         """Stop and remove the runner for thread_id. No-op if not found."""

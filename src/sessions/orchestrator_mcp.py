@@ -538,13 +538,24 @@ class LocalOrchestratorMcpServer:
 
         @self._fastmcp.tool(
             name="send_to_session",
-            description="Send a message to a session — injects a user prompt.",
+            description=(
+                "Send a message to a session — injects a user prompt. "
+                "When the target session finishes its turn, the originating "
+                "orchestrator (this thread) gets a wake-up notification "
+                "automatically — no need to schedule polling."
+            ),
         )
         async def send_to_session(thread_id: int, message: str) -> str:
             runner = self._session_manager.get(thread_id)
             if not runner:
                 return f"No session found for thread {thread_id}"
-            await runner.enqueue(message)
+            # Tag the queued message with our thread_id so the receiving
+            # runner can call back via SessionManager.handle_subagent_done
+            # when the turn completes (5s batched).
+            await runner.enqueue(
+                message,
+                origin_thread_id=self._orchestrator_thread_id,
+            )
             return f"Message sent to thread {thread_id}"
 
     async def start(self) -> str:

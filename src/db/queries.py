@@ -24,6 +24,17 @@ async def get_orchestrator_topic() -> dict | None:
         return dict(row) if row else None
 
 
+async def get_topic_by_thread(thread_id: int) -> dict | None:
+    """Return a single topic row by thread_id, or None if not found."""
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "SELECT thread_id, name, is_orchestrator FROM topics WHERE thread_id = ?",
+            (thread_id,),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
 async def insert_session(
     thread_id: int,
     workdir: str,
