@@ -49,6 +49,67 @@ def _get_runner_or_none(session_manager: SessionManager, thread_id: int):
     return session_manager.get(thread_id)
 
 
+def _with_reply_context(message: Message, base_text: str, max_quote_chars: int = 400) -> str:
+    """Prepend Telegram reply-to-message context to ``base_text``.
+
+    When the user replies to a previous message in Telegram, ``message.reply_to_message``
+    holds the quoted message. The Claude session needs this context to understand
+    *what* the user is pointing at when they say things like "Вот" or "И вот".
+
+    If the user did not reply to anything, returns ``base_text`` unchanged.
+
+    Format: ``[REPLY TO (@<author>): "<first N chars of quoted>"] <base_text>``
+    """
+    reply = getattr(message, "reply_to_message", None)
+    if reply is None:
+        return base_text
+
+    # Pull text from any of the typical fields (text, caption, voice transcript fallback)
+    quoted_text: str | None = None
+    for attr in ("text", "caption"):
+        value = getattr(reply, attr, None)
+        if isinstance(value, str) and value.strip():
+            quoted_text = value.strip()
+            break
+
+    # If quoted message has no text (sticker, voice without transcript, etc.) — fall back to a
+    # synthetic placeholder so Claude at least knows there *was* a referenced message
+    if not quoted_text:
+        if getattr(reply, "voice", None) is not None:
+            quoted_text = "<voice message>"
+        elif getattr(reply, "photo", None):
+            quoted_text = "<photo>"
+        elif getattr(reply, "document", None) is not None:
+            quoted_text = f"<document: {getattr(reply.document, 'file_name', '?')}>"
+        elif getattr(reply, "sticker", None) is not None:
+            quoted_text = "<sticker>"
+        else:
+            quoted_text = "<non-text message>"
+
+    # Truncate
+    if len(quoted_text) > max_quote_chars:
+        quoted_text = quoted_text[: max_quote_chars - 1].rstrip() + "…"
+
+    # Author label — prefer username, fall back to first_name + last_name, then "bot"/"user"
+    author = "user"
+    if getattr(reply, "from_user", None) is not None:
+        u = reply.from_user
+        if getattr(u, "is_bot", False):
+            author = "assistant"
+        elif getattr(u, "username", None):
+            author = f"@{u.username}"
+        elif getattr(u, "first_name", None):
+            full = u.first_name
+            if getattr(u, "last_name", None):
+                full = f"{full} {u.last_name}"
+            author = full
+
+    # Collapse newlines in quote to keep prefix on one logical line
+    quoted_one_line = quoted_text.replace("\n", " ⏎ ")
+
+    return f"[REPLY TO ({author}): \"{quoted_one_line}\"]\n{base_text}"
+
+
 def _parse_new_command_args(text: str) -> tuple[str, str, str, str] | None:
     """Parse `/new` arguments preserving legacy positional behavior.
 
@@ -411,7 +472,7 @@ async def handle_voice(message: Message, session_manager: SessionManager) -> Non
             return
         # 👀 = enqueued to Claude session
         await _react(message, "👀")
-        await runner.enqueue(text, reply_to_message_id=message.message_id)
+        await runner.enqueue(_with_reply_context(message, text), reply_to_message_id=message.message_id)
     except ConnectionError as e:
         await message.reply(str(e))
     except Exception as e:
@@ -481,7 +542,7 @@ async def handle_photo(message: Message, session_manager: SessionManager) -> Non
             dest = Path(runner.workdir) / f"photo_{photo.file_unique_id}.jpg"
             dest.write_bytes(image_data)
             enqueue_text = f"User sent a photo: {dest}\n{caption}".strip()
-            await runner.enqueue(enqueue_text, reply_to_message_id=message.message_id)
+            await runner.enqueue(_with_reply_context(message, enqueue_text), reply_to_message_id=message.message_id)
     except ConnectionError as e:
         await message.reply(str(e))
     except Exception as e:
@@ -530,7 +591,7 @@ async def handle_document(message: Message, session_manager: SessionManager) -> 
             dest = Path(runner.workdir) / filename
             dest.write_bytes(file_bytes)
             enqueue_text = f"User sent file: {filename} at {dest}\n{caption}".strip()
-            await runner.enqueue(enqueue_text, reply_to_message_id=message.message_id)
+            await runner.enqueue(_with_reply_context(message, enqueue_text), reply_to_message_id=message.message_id)
     except ConnectionError as e:
         await message.reply(str(e))
     except Exception as e:
@@ -692,6 +753,6 @@ async def handle_session_message(message: Message, session_manager: SessionManag
 
     # Enqueue to session with reply tracking
     try:
-        await runner.enqueue(text, reply_to_message_id=message.message_id)
+        await runner.enqueue(_with_reply_context(message, text), reply_to_message_id=message.message_id)
     except ConnectionError as e:
         await message.reply(str(e))
